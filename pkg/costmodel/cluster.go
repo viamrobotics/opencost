@@ -26,19 +26,54 @@ const defaultLocalStoragePricePerGBHr = 0.04 / 730.0
 // localStoragePricePerGBHr returns the price per GB-hour of nodes' local disks: the
 // provider's LocalStorage custom pricing if set, otherwise defaultLocalStoragePricePerGBHr.
 func localStoragePricePerGBHr(cp models.Provider) float64 {
+	if price, ok := configuredLocalStoragePricePerGBHr(cp); ok {
+		return price
+	}
+	return defaultLocalStoragePricePerGBHr
+}
+
+// configuredLocalStoragePricePerGBHr returns the provider's LocalStorage custom pricing, or
+// false if it is unset or invalid.
+func configuredLocalStoragePricePerGBHr(cp models.Provider) (float64, bool) {
 	if cp == nil {
-		return defaultLocalStoragePricePerGBHr
+		return 0, false
 	}
 	cfg, err := cp.GetConfig()
 	if err != nil || cfg == nil || cfg.LocalStorage == "" {
-		return defaultLocalStoragePricePerGBHr
+		return 0, false
 	}
 	price, err := strconv.ParseFloat(cfg.LocalStorage, 64)
 	if err != nil || math.IsNaN(price) || math.IsInf(price, 0) || price < 0 {
 		log.DedupedWarningf(5, "Invalid localStorage price %q, using the default local disk price", cfg.LocalStorage)
-		return defaultLocalStoragePricePerGBHr
+		return 0, false
 	}
-	return price
+	return price, true
+}
+
+// localDiskPricerFor returns the provider as a LocalDiskPricer, or nil if it can't price local
+// disks or if custom pricing is enabled with a LocalStorage price, which then applies to every
+// local disk, as custom CPU, RAM and GPU prices override the provider's node prices.
+func localDiskPricerFor(cp models.Provider) models.LocalDiskPricer {
+	pricer, ok := cp.(models.LocalDiskPricer)
+	if !ok {
+		return nil
+	}
+	if _, configured := configuredLocalStoragePricePerGBHr(cp); configured && provider.CustomPricesEnabled(cp) {
+		return nil
+	}
+	return pricer
+}
+
+// localDiskPricePerGBHr returns the price per GB-hour of a node's local disk: the provider's
+// price for the node's disk, if it has one, otherwise fallback.
+func localDiskPricePerGBHr(pricer models.LocalDiskPricer, nodeLabels map[string]string, fallback float64) float64 {
+	if pricer == nil || len(nodeLabels) == 0 {
+		return fallback
+	}
+	if price, ok := pricer.LocalDiskPricing(nodeLabels); ok {
+		return price
+	}
+	return fallback
 }
 
 // Costs represents cumulative and monthly cluster costs over a given duration. Costs
@@ -142,16 +177,34 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 	resLocalStorageBytes := []*source.LocalStorageBytesResult{}
 	resLocalActiveMins := []*source.LocalStorageActiveMinutesResult{}
 
+	// A provider that can price each node's local disk by its type needs the nodes' labels.
+	// That query is optional: without labels, local disks get the configured local storage price.
+	localDiskPricer := localDiskPricerFor(cp)
+	resNodeLabels := []*source.NodeLabelsResult{}
+
 	if env.IsAssetIncludeLocalDiskCost() {
 		resChLocalStoreageUsedAvg := source.WithGroup(grp, mq.QueryLocalStorageUsedAvg(start, end))
 		resChLocalStoreageUsedMax := source.WithGroup(grp, mq.QueryLocalStorageUsedMax(start, end))
 		resChLocalStorageBytes := source.WithGroup(grp, mq.QueryLocalStorageBytes(start, end))
 		resChLocalActiveMins := source.WithGroup(grp, mq.QueryLocalStorageActiveMinutes(start, end))
 
+		var resChNodeLabels *source.QueryGroupFuture[source.NodeLabelsResult]
+		optionalGrp := source.NewQueryGroup()
+		if localDiskPricer != nil {
+			resChNodeLabels = source.WithGroup(optionalGrp, mq.QueryNodeLabels(start, end))
+		}
+
 		resLocalStorageUsedAvg, _ = resChLocalStoreageUsedAvg.Await()
 		resLocalStorageUsedMax, _ = resChLocalStoreageUsedMax.Await()
 		resLocalStorageBytes, _ = resChLocalStorageBytes.Await()
 		resLocalActiveMins, _ = resChLocalActiveMins.Await()
+
+		if resChNodeLabels != nil {
+			resNodeLabels, _ = resChNodeLabels.Await()
+		}
+		for _, err := range optionalGrp.Errors() {
+			log.Warnf("ClusterDisks: %s", err)
+		}
 	}
 
 	if grp.HasErrors() {
@@ -168,6 +221,9 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 	}
 
 	localStorageDisks := map[DiskIdentifier]localStorage{}
+	// Distinct devices per instance that passed the filters. The provider prices a node's boot
+	// disk, so its price is used only when the kept device is the node's only one.
+	localStorageDevices := map[DiskIdentifier]map[string]struct{}{}
 
 	// Start with local storage bytes so that the device with the largest size which has passed the
 	// query filters can be determined
@@ -196,6 +252,10 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		}
 
 		key := DiskIdentifier{cluster, name}
+		if localStorageDevices[key] == nil {
+			localStorageDevices[key] = map[string]struct{}{}
+		}
+		localStorageDevices[key][device] = struct{}{}
 
 		// only keep the device with the most bytes per instance
 		if current, ok := localStorageDisks[key]; !ok || current.disk.Bytes < bytes {
@@ -268,6 +328,7 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 	}
 
 	localStoragePrice := localStoragePricePerGBHr(cp)
+	nodeLabels := buildLabelsMap(resNodeLabels)
 	for _, result := range resLocalActiveMins {
 		cluster := result.Cluster
 		if cluster == "" {
@@ -306,8 +367,13 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		ls.disk.Start = s
 		ls.disk.Minutes = mins
 
+		price := localStoragePrice
+		if len(localStorageDevices[key]) == 1 {
+			price = localDiskPricePerGBHr(localDiskPricer, nodeLabels[nodeIdentifierNoProviderID{Cluster: cluster, Name: name}], localStoragePrice)
+		}
+
 		// Cost = GiB * hours * $-per-GB-hour
-		ls.disk.Cost = (ls.disk.Bytes / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePrice
+		ls.disk.Cost = (ls.disk.Bytes / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * price
 
 		bytesUsedAvg := 0.0
 		if ls.disk.BytesUsedAvgPtr != nil {
@@ -315,7 +381,7 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		}
 		// Used Cost = Used GiB * hours * $-per-GB-hour
 		if ls.disk.Cost > 0 {
-			ls.disk.Breakdown.System = ((bytesUsedAvg / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePrice) / ls.disk.Cost
+			ls.disk.Breakdown.System = ((bytesUsedAvg / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * price) / ls.disk.Cost
 		} else {
 			ls.disk.Breakdown.System = 0
 		}

@@ -27,6 +27,7 @@ import (
 	"github.com/opencost/opencost/core/pkg/util"
 	"github.com/opencost/opencost/core/pkg/util/fileutil"
 	"github.com/opencost/opencost/core/pkg/util/json"
+	"github.com/opencost/opencost/core/pkg/util/promutil"
 	"github.com/opencost/opencost/core/pkg/util/timeutil"
 	"github.com/opencost/opencost/pkg/env"
 	"github.com/rs/zerolog"
@@ -35,6 +36,7 @@ import (
 	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/compute/v1"
+	v1 "k8s.io/api/core/v1"
 )
 
 const GKE_GPU_TAG = "cloud.google.com/gke-accelerator"
@@ -1544,6 +1546,39 @@ func (gcp *GCP) GetPVKey(pv *clustercache.PersistentVolume, parameters map[strin
 		StorageClassParameters: parameters,
 		DefaultRegion:          defaultRegion,
 	}
+}
+
+// GKEBootDiskLabel is the node label in which GKE records the type of a node's boot disk
+// (e.g. pd-balanced, hyperdisk-balanced).
+const GKEBootDiskLabel = "cloud.google.com/gke-boot-disk"
+
+var _ models.LocalDiskPricer = (*GCP)(nil)
+
+// LocalDiskPricing prices a GKE node's boot disk like a zonal persistent disk of the type in
+// its GKEBootDiskLabel, in the node's region. It returns false for nodes without the label
+// and for disk types without a downloaded price.
+func (gcp *GCP) LocalDiskPricing(nodeLabels map[string]string) (float64, bool) {
+	diskType, _ := promutil.LookupWithSanitizedFallback(nodeLabels, GKEBootDiskLabel)
+	if diskType == "" {
+		return 0, false
+	}
+	region, _ := promutil.LookupWithSanitizedFallback(nodeLabels, v1.LabelTopologyRegion)
+	if region == "" {
+		region, _ = promutil.LookupWithSanitizedFallback(nodeLabels, v1.LabelZoneRegion)
+	}
+	if region == "" {
+		region = gcp.ClusterRegion
+	}
+
+	pv, err := gcp.PVPricing(&pvKey{StorageClassParameters: map[string]string{"type": diskType}, DefaultRegion: region})
+	if err != nil || pv == nil || pv.Cost == "" {
+		return 0, false
+	}
+	price, err := strconv.ParseFloat(pv.Cost, 64)
+	if err != nil || math.IsNaN(price) || math.IsInf(price, 0) || price < 0 {
+		return 0, false
+	}
+	return price, true
 }
 
 func (key *pvKey) Features() string {

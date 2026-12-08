@@ -107,6 +107,15 @@ type PVKey interface {
 	ID() string
 }
 
+// LocalDiskPricer is implemented by providers that can price a node's local (boot) disk
+// from the node's labels. Label names may be given as in Kubernetes
+// ("topology.kubernetes.io/region") or sanitized for Prometheus ("topology_kubernetes_io_region").
+type LocalDiskPricer interface {
+	// LocalDiskPricing returns the price per GiB-hour of the local disk of a node with the
+	// given labels, or false if the provider can't price it.
+	LocalDiskPricing(nodeLabels map[string]string) (float64, bool)
+}
+
 // OutOfClusterAllocation represents a cloud provider cost not associated with kubernetes
 type OutOfClusterAllocation struct {
 	Aggregator  string  `json:"aggregator"`
@@ -135,7 +144,8 @@ type CustomPricing struct {
 	// (e.g. PV, disk) resources.
 	Storage string `json:"storage"`
 	// LocalStorage is a string-encoded float describing cost per GB-hour of nodes'
-	// local disks (e.g. boot disks). Optional: when empty, $0.04 per GB-month is used.
+	// local disks (e.g. boot disks) that the provider can't price itself (see
+	// LocalDiskPricer). Optional: when empty, $0.04 per GB-month is used.
 	LocalStorage                 string `json:"localStorage"`
 	ZoneNetworkEgress            string `json:"zoneNetworkEgress"`
 	RegionNetworkEgress          string `json:"regionNetworkEgress"`

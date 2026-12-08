@@ -220,3 +220,48 @@ func TestGCP_PVPricing_DiskTypeAddedAfterDownload(t *testing.T) {
 	require.NoError(t, err)
 	assert.InDelta(t, 0.187/730, hourly, 1e-12)
 }
+
+func TestGCP_LocalDiskPricing(t *testing.T) {
+	gcp := &GCP{Clientset: &clustercache.MockClusterCache{}, ClusterRegion: "us-east4"}
+	fileBytes, err := os.ReadFile("./test/disk_skus.json")
+	require.NoError(t, err)
+	pricing, _, err := gcp.parsePage(bytes.NewReader(fileBytes), map[string]models.Key{},
+		gcp.pvPricingKeys(map[string]struct{}{"us-east4": {}}, "us-east4"))
+	require.NoError(t, err)
+	gcp.Pricing = pricing
+
+	testCases := map[string]struct {
+		labels  map[string]string
+		monthly float64
+		ok      bool
+	}{
+		"pd-balanced, Kubernetes label names": {
+			labels:  map[string]string{GKEBootDiskLabel: "pd-balanced", v1.LabelTopologyRegion: "us-east4"},
+			monthly: 0.110, ok: true,
+		},
+		"hyperdisk-balanced, Prometheus label names": {
+			labels:  map[string]string{"cloud_google_com_gke_boot_disk": "hyperdisk-balanced", "topology_kubernetes_io_region": "us-east4"},
+			monthly: 0.080, ok: true,
+		},
+		"pd-ssd, deprecated region label": {
+			labels:  map[string]string{GKEBootDiskLabel: "pd-ssd", v1.LabelZoneRegion: "us-east4"},
+			monthly: 0.187, ok: true,
+		},
+		"no region label uses the cluster region": {
+			labels:  map[string]string{GKEBootDiskLabel: "pd-standard"},
+			monthly: 0.044, ok: true,
+		},
+		"no boot disk label":    {labels: map[string]string{v1.LabelTopologyRegion: "us-east4"}},
+		"unknown disk type":     {labels: map[string]string{GKEBootDiskLabel: "some-future-disk", v1.LabelTopologyRegion: "us-east4"}},
+		"region without prices": {labels: map[string]string{GKEBootDiskLabel: "pd-balanced", v1.LabelTopologyRegion: "us-central1"}},
+		"empty boot disk label": {labels: map[string]string{GKEBootDiskLabel: "", v1.LabelTopologyRegion: "us-east4"}},
+		"nil labels":            {},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			price, ok := gcp.LocalDiskPricing(tc.labels)
+			assert.Equal(t, tc.ok, ok)
+			assert.InDelta(t, tc.monthly/730, price, 1e-12)
+		})
+	}
+}
