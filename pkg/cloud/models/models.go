@@ -133,7 +133,10 @@ type CustomPricing struct {
 	SpotGPU string `json:"spotGPU"`
 	// Storage is a string-encoded float describing cost per GB-hour of storage
 	// (e.g. PV, disk) resources.
-	Storage                      string `json:"storage"`
+	Storage string `json:"storage"`
+	// LocalStorage is a string-encoded float describing cost per GB-hour of nodes'
+	// local disks (e.g. boot disks). Optional: when empty, $0.04 per GB-month is used.
+	LocalStorage                 string `json:"localStorage"`
 	ZoneNetworkEgress            string `json:"zoneNetworkEgress"`
 	RegionNetworkEgress          string `json:"regionNetworkEgress"`
 	InternetNetworkEgress        string `json:"internetNetworkEgress"`
@@ -217,7 +220,7 @@ func SetCustomPricingField(obj *CustomPricing, name string, value string) error 
 	// validation work in order to prevent "NaN" and other invalid strings
 	// from getting set here.
 	switch strings.ToLower(name) {
-	case "cpu", "gpu", "ram", "spotcpu", "spotgpu", "spotram", "storage", "zonenetworkegress", "regionnetworkegress", "internetnetworkegress", "natgatewayegress", "natgatewayingress":
+	case "cpu", "gpu", "ram", "spotcpu", "spotgpu", "spotram", "storage", "localstorage", "zonenetworkegress", "regionnetworkegress", "internetnetworkegress", "natgatewayegress", "natgatewayingress":
 		// If we are sent an empty string, ignore the key and don't change the value
 		if value == "" {
 			return nil

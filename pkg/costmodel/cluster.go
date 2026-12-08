@@ -1,6 +1,7 @@
 package costmodel
 
 import (
+	"math"
 	"net"
 	"strconv"
 	"time"
@@ -18,7 +19,27 @@ import (
 
 const MAX_LOCAL_STORAGE_SIZE = 1024 * 1024 * 1024 * 1024
 
-const localStoragePricePerGBHr = 0.04 / 730.0
+// defaultLocalStoragePricePerGBHr is the price of nodes' local disks when the provider's
+// custom pricing doesn't set LocalStorage.
+const defaultLocalStoragePricePerGBHr = 0.04 / 730.0
+
+// localStoragePricePerGBHr returns the price per GB-hour of nodes' local disks: the
+// provider's LocalStorage custom pricing if set, otherwise defaultLocalStoragePricePerGBHr.
+func localStoragePricePerGBHr(cp models.Provider) float64 {
+	if cp == nil {
+		return defaultLocalStoragePricePerGBHr
+	}
+	cfg, err := cp.GetConfig()
+	if err != nil || cfg == nil || cfg.LocalStorage == "" {
+		return defaultLocalStoragePricePerGBHr
+	}
+	price, err := strconv.ParseFloat(cfg.LocalStorage, 64)
+	if err != nil || math.IsNaN(price) || math.IsInf(price, 0) || price < 0 {
+		log.DedupedWarningf(5, "Invalid localStorage price %q, using the default local disk price", cfg.LocalStorage)
+		return defaultLocalStoragePricePerGBHr
+	}
+	return price
+}
 
 // Costs represents cumulative and monthly cluster costs over a given duration. Costs
 // are broken down by cores, memory, and storage.
@@ -246,6 +267,7 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		ls.disk.BytesUsedMaxPtr = &bytesMax
 	}
 
+	localStoragePrice := localStoragePricePerGBHr(cp)
 	for _, result := range resLocalActiveMins {
 		cluster := result.Cluster
 		if cluster == "" {
@@ -285,7 +307,7 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		ls.disk.Minutes = mins
 
 		// Cost = GiB * hours * $-per-GB-hour
-		ls.disk.Cost = (ls.disk.Bytes / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePricePerGBHr
+		ls.disk.Cost = (ls.disk.Bytes / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePrice
 
 		bytesUsedAvg := 0.0
 		if ls.disk.BytesUsedAvgPtr != nil {
@@ -293,7 +315,7 @@ func ClusterDisks(dataSource source.OpenCostDataSource, cp models.Provider, star
 		}
 		// Used Cost = Used GiB * hours * $-per-GB-hour
 		if ls.disk.Cost > 0 {
-			ls.disk.Breakdown.System = ((bytesUsedAvg / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePricePerGBHr) / ls.disk.Cost
+			ls.disk.Breakdown.System = ((bytesUsedAvg / 1024 / 1024 / 1024) * (ls.disk.Minutes / 60) * localStoragePrice) / ls.disk.Cost
 		} else {
 			ls.disk.Breakdown.System = 0
 		}
